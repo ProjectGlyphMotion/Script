@@ -58,6 +58,16 @@ FRAME_QUEUE_SIZE = 30
 UTILIZATION_UPDATE_INTERVAL = 1.0
 MAX_RAM_USAGE_PERCENT = 85.0
 
+# --- Watermark Configuration ---
+ENABLE_WATERMARK = True
+WATERMARK_TEXT = "Processed by projectglyphmotion.studio"
+WATERMARK_FONT_DIVISOR = 40
+WATERMARK_OPACITY = 0.7
+WATERMARK_MARGIN_FRACTION = 0.02
+FFMPEG_CRF_VALUE = 23 
+FFMPEG_VIDEO_CODEC = "libx264"
+FFMPEG_PRESET = "medium"
+
 # +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 # +++ User Configuration +++
 ENABLE_PREVIEW_IN_SCRIPT = False
@@ -209,6 +219,36 @@ def parse_arguments():
     parser.add_argument("--box_color", type=str, default="0,255,0", help="Color for bounding box as R,G,B (default: green)")
     return parser.parse_args()
 
+def get_watermark_filter():
+    """
+    Generates an FFmpeg drawtext filter for the watermark.
+    Uses dynamic expressions so it scales with any video resolution/aspect ratio.
+    """
+    if not ENABLE_WATERMARK:
+        return ""
+
+    # Escape special characters in the text for FFmpeg
+    escaped_text = WATERMARK_TEXT.replace("\\", "\\\\").replace(":", "\\:")
+
+    # Calculate divisors for portrait vs landscape
+    portrait_divisor = WATERMARK_FONT_DIVISOR * 1.5 
+    landscape_divisor = WATERMARK_FONT_DIVISOR
+
+    watermark_filter = (
+        f"drawtext="
+        f"text='{escaped_text}':"
+        f"fontsize=if(gt(h\\,w)\\,min(w\\,h)/{portrait_divisor}\\,h/{landscape_divisor}):"
+        f"fontcolor=white@{WATERMARK_OPACITY}:"
+        f"x=w-tw-(h*{WATERMARK_MARGIN_FRACTION}):"
+        f"y=h-th-(h*{WATERMARK_MARGIN_FRACTION}):"
+        f"box=1:"
+        f"boxcolor=black@{WATERMARK_OPACITY * 0.5}:"
+        f"boxborderw=if(gt(h\\,w)\\,min(w\\,h)/{portrait_divisor}/4\\,h/{landscape_divisor}/4)"
+    )
+    
+    print(f"[INFO] Watermark ENABLED: \"{WATERMARK_TEXT}\"")
+    return watermark_filter
+
 def process_audio_ffmpeg(video_source_path, temp_silent_video_abs_path, final_output_video_path, target_fps):
     if not FFMPEG_AVAILABLE:
         print("⚠️ [WARNING] [AUDIO_THREAD] ffmpeg not available. Skipping audio merge.")
@@ -221,13 +261,28 @@ def process_audio_ffmpeg(video_source_path, temp_silent_video_abs_path, final_ou
         print(f"❌ [ERROR] [AUDIO_THREAD] Temporary silent video '{temp_silent_video_abs_path}' not found. Cannot merge audio.")
         return False
 
-    print(f"\n[AUDIO_THREAD] Adding audio using ffmpeg (direct video stream copy mode).")
+    print(f"\n[AUDIO_THREAD] Processing audio and watermark using ffmpeg.")
     if os.path.exists(final_output_video_path): print(f"⚠️ [WARNING] Output file {final_output_video_path} exists. Overwriting.")
 
     ffmpeg_command_base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stats",
                            "-i", temp_silent_video_abs_path, "-i", video_source_path]
 
-    video_codec_params = ["-c:v", "copy"]
+    # Check for watermark and determine codec parameters
+    watermark_filter = get_watermark_filter()
+    
+    if watermark_filter:
+        # Re-encode is required for watermark
+        video_codec_params = [
+            "-vf", watermark_filter,
+            "-c:v", FFMPEG_VIDEO_CODEC,
+            "-preset", FFMPEG_PRESET,
+            "-crf", str(FFMPEG_CRF_VALUE)
+        ]
+        print("[INFO] Applying watermark (re-encoding video).")
+    else:
+        # Copy stream if no watermark
+        video_codec_params = ["-c:v", "copy"]
+        print("[INFO] No watermark. Copying video stream (lossless).")
 
     ffmpeg_command = ffmpeg_command_base + video_codec_params + ["-c:a", "aac", "-map", "0:v:0", "-map", "1:a:0?", "-shortest", final_output_video_path]
 
@@ -307,7 +362,8 @@ def main():
 
     print(f"[INFO] Final output video will be saved as: {final_output_video_path}")
 
-    print("[INFO] ffmpeg will use direct video stream copy (original quality from processing).")
+    # Notice: Copy mode is conditional now based on watermark
+    print("[INFO] ffmpeg will use direct video stream copy if watermark is disabled, or re-encode if enabled.")
 
     device_to_use = "cpu"
     if use_gpu and torch.cuda.is_available(): device_to_use = "cuda"; print("✅ [SUCCESS] CUDA GPU available. Using GPU.")
