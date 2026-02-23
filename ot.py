@@ -8,7 +8,8 @@ import sys
 import subprocess
 import threading
 import time
-import queue # For threaded frame reading
+import queue
+import platform
 
 # Attempt to import psutil for CPU/Memory monitoring
 try:
@@ -58,23 +59,19 @@ FRAME_QUEUE_SIZE = 30
 UTILIZATION_UPDATE_INTERVAL = 1.0
 MAX_RAM_USAGE_PERCENT = 85.0
 
-# --- Watermark Configuration ---
+# Watermark Configuration
 ENABLE_WATERMARK = True
 WATERMARK_TEXT = "Processed by projectglyphmotion.studio"
-WATERMARK_FONT_DIVISOR = 40
-WATERMARK_OPACITY = 0.7
-WATERMARK_MARGIN_FRACTION = 0.02
-FFMPEG_CRF_VALUE = 23 
-FFMPEG_VIDEO_CODEC = "libx264"
-FFMPEG_PRESET = "medium"
 
-# +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-# +++ User Configuration +++
+# Simplified OpenCV watermark settings
+WATERMARK_SCALE_FACTOR = 1.0  # Base scale
+WATERMARK_THICKNESS = 1
+WATERMARK_MARGIN_FRACTION = 0.02
+
+# User Configuration
 ENABLE_PREVIEW_IN_SCRIPT = False
 USE_GPU_IN_SCRIPT = True
 TARGET_PROCESSING_WIDTH = None
-# +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-
 
 def get_system_utilization(device_to_use):
     util_stats = {}
@@ -104,34 +101,25 @@ def format_utilization_string(stats):
     return " | ".join(parts) if parts else "Stats N/A"
 
 
-def frame_reader_thread_func(cap, frame_input_queue, stop_event, target_width=None, rotate_for_portrait=False):
+def frame_reader_thread_func(cap, frame_input_queue, stop_event, target_width=None):
     print("[INFO] Frame reader thread started.")
     count = 0
     original_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    intermediate_width = original_width
-    intermediate_height = original_height
-
-    if rotate_for_portrait:
-        print(f"[INFO] Frame reader: Rotating frames 90 degrees clockwise to correct portrait orientation.")
-        intermediate_width = original_height
-        intermediate_height = original_width
-
-    processing_width = intermediate_width
-    processing_height = intermediate_height
+    processing_width = original_width
+    processing_height = original_height
     do_resize = False
 
-    if target_width and target_width > 0 and target_width < intermediate_width:
-        aspect_ratio = intermediate_height / intermediate_width
+    if target_width and target_width > 0 and target_width < original_width:
+        aspect_ratio = original_height / original_width
         processing_width = target_width
         processing_height = int(processing_width * aspect_ratio)
         if processing_height % 2 != 0: processing_height +=1
         do_resize = True
-        print(f"[INFO] Frame reader: Resizing frames from {intermediate_width}x{intermediate_height} to {processing_width}x{processing_height} (after potential rotation).")
+        print(f"[INFO] Frame reader: Resizing frames from {original_width}x{original_height} to {processing_width}x{processing_height}.")
     else:
-        print(f"[INFO] Frame reader: Processing at intermediate resolution {intermediate_width}x{intermediate_height} (after potential rotation, if any).")
-
+        print(f"[INFO] Frame reader: Processing at native resolution {original_width}x{original_height}.")
 
     while not stop_event.is_set() and cap.isOpened():
         if PSUTIL_AVAILABLE:
@@ -154,9 +142,6 @@ def frame_reader_thread_func(cap, frame_input_queue, stop_event, target_width=No
                 print(f"[INFO] Frame reader: End of video or cannot read frame after {count} frames.")
                 frame_input_queue.put((False, None, None, None))
                 break
-
-            if rotate_for_portrait:
-                frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
 
             if do_resize:
                 try:
@@ -217,39 +202,16 @@ def parse_arguments():
     parser.add_argument("--allowed_classes",nargs="+",default=DEFAULT_ALLOWED_CLASSES,help=f"Classes to track.")
     parser.add_argument("--confidence_threshold",type=float,default=DEFAULT_CONFIDENCE_THRESHOLD,help=f"Min confidence.")
     parser.add_argument("--box_color", type=str, default="0,255,0", help="Color for bounding box as R,G,B (default: green)")
+    # --- NEW ROI FLAG ---
+    parser.add_argument("-r", "--select_roi", action="store_true", help="Manually select Region of Interest (ROI) for tracking.")
     return parser.parse_args()
 
-def get_watermark_filter():
-    """
-    Generates an FFmpeg drawtext filter for the watermark.
-    Uses dynamic expressions so it scales with any video resolution/aspect ratio.
-    """
-    if not ENABLE_WATERMARK:
-        return ""
-
-    # Escape special characters in the text for FFmpeg
-    escaped_text = WATERMARK_TEXT.replace("\\", "\\\\").replace(":", "\\:")
-
-    # Calculate divisors for portrait vs landscape
-    portrait_divisor = WATERMARK_FONT_DIVISOR * 1.5 
-    landscape_divisor = WATERMARK_FONT_DIVISOR
-
-    watermark_filter = (
-        f"drawtext="
-        f"text='{escaped_text}':"
-        f"fontsize=if(gt(h\\,w)\\,min(w\\,h)/{portrait_divisor}\\,h/{landscape_divisor}):"
-        f"fontcolor=white@{WATERMARK_OPACITY}:"
-        f"x=w-tw-(h*{WATERMARK_MARGIN_FRACTION}):"
-        f"y=h-th-(h*{WATERMARK_MARGIN_FRACTION}):"
-        f"box=1:"
-        f"boxcolor=black@{WATERMARK_OPACITY * 0.5}:"
-        f"boxborderw=if(gt(h\\,w)\\,min(w\\,h)/{portrait_divisor}/4\\,h/{landscape_divisor}/4)"
-    )
-    
-    print(f"[INFO] Watermark ENABLED: \"{WATERMARK_TEXT}\"")
-    return watermark_filter
 
 def process_audio_ffmpeg(video_source_path, temp_silent_video_abs_path, final_output_video_path, target_fps):
+    """
+    Merges audio from source to processed video.
+    Uses 'copy' codec for video to preserve quality and speed.
+    """
     if not FFMPEG_AVAILABLE:
         print("⚠️ [WARNING] [AUDIO_THREAD] ffmpeg not available. Skipping audio merge.")
         if os.path.exists(temp_silent_video_abs_path) and not os.path.exists(final_output_video_path):
@@ -261,30 +223,23 @@ def process_audio_ffmpeg(video_source_path, temp_silent_video_abs_path, final_ou
         print(f"❌ [ERROR] [AUDIO_THREAD] Temporary silent video '{temp_silent_video_abs_path}' not found. Cannot merge audio.")
         return False
 
-    print(f"\n[AUDIO_THREAD] Processing audio and watermark using ffmpeg.")
+    print(f"\n[AUDIO_THREAD] Merging audio (Stream Copy).")
     if os.path.exists(final_output_video_path): print(f"⚠️ [WARNING] Output file {final_output_video_path} exists. Overwriting.")
 
-    ffmpeg_command_base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stats",
-                           "-i", temp_silent_video_abs_path, "-i", video_source_path]
-
-    # Check for watermark and determine codec parameters
-    watermark_filter = get_watermark_filter()
-    
-    if watermark_filter:
-        # Re-encode is required for watermark
-        video_codec_params = [
-            "-vf", watermark_filter,
-            "-c:v", FFMPEG_VIDEO_CODEC,
-            "-preset", FFMPEG_PRESET,
-            "-crf", str(FFMPEG_CRF_VALUE)
-        ]
-        print("[INFO] Applying watermark (re-encoding video).")
-    else:
-        # Copy stream if no watermark
-        video_codec_params = ["-c:v", "copy"]
-        print("[INFO] No watermark. Copying video stream (lossless).")
-
-    ffmpeg_command = ffmpeg_command_base + video_codec_params + ["-c:a", "aac", "-map", "0:v:0", "-map", "1:a:0?", "-shortest", final_output_video_path]
+    # Using -c:v copy is CRITICAL here. 
+    # It takes the video stream we just created with OpenCV (which now has the watermark burned in)
+    # and copies it directly without re-encoding, avoiding all complex filter issues.
+    ffmpeg_command = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stats",
+        "-i", temp_silent_video_abs_path,
+        "-i", video_source_path,
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-map", "0:v:0",
+        "-map", "1:a:0?",
+        "-shortest",
+        final_output_video_path
+    ]
 
     try:
         print(f"[AUDIO_THREAD] Executing: {' '.join(ffmpeg_command)}")
@@ -363,7 +318,7 @@ def main():
     print(f"[INFO] Final output video will be saved as: {final_output_video_path}")
 
     # Notice: Copy mode is conditional now based on watermark
-    print("[INFO] ffmpeg will use direct video stream copy if watermark is disabled, or re-encode if enabled.")
+    print("[INFO] ffmpeg will use direct video stream copy (fast/safe). Watermark is applied by OpenCV.")
 
     device_to_use = "cpu"
     if use_gpu and torch.cuda.is_available(): device_to_use = "cuda"; print("✅ [SUCCESS] CUDA GPU available. Using GPU.")
@@ -384,23 +339,11 @@ def main():
 
     original_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
-    rotate_for_portrait = False
-
-    if original_width / original_height > 1.2 and original_height / original_width > 0.5:
-            rotate_for_portrait = True
-            print(f"[INFO] Input video dimensions {original_width}x{original_height} suggest a portrait video read as landscape. Frames will be rotated.")
-    else:
-            print(f"[INFO] Input video dimensions {original_width}x{original_height} appear to be correct. No rotation assumed.")
-
+    
+    print(f"[INFO] Input video dimensions: {original_width}x{original_height}")
 
     output_width = original_width
     output_height = original_height
-
-    if rotate_for_portrait:
-        output_width = original_height
-        output_height = original_width
-        print(f"[INFO] Output video dimensions will be {output_width}x{output_height} (after rotation).")
 
     effective_target_width_for_reader = None
 
@@ -414,6 +357,62 @@ def main():
             print(f"[INFO] Target processing width set to {output_width}. Final output video will be resized to {output_width}x{output_height}")
         else:
             print(f"[INFO] Target processing width ({target_processing_width}) is not less than the effective video width ({output_width}). Processing at effective resolution.")
+    
+    # ROI Selection Logic
+    roi_bbox = None
+    if args.select_roi:
+        print("[INFO] ROI selection requested. Reading first frame...")
+        ret, first_frame = cap.read()
+        if ret:
+            # Must replicate the preprocessing logic (resize) used in reader thread
+            preview_frame = first_frame
+            
+            if effective_target_width_for_reader:
+                try:
+                    preview_frame = cv2.resize(preview_frame, (output_width, output_height), interpolation=cv2.INTER_AREA)
+                except: pass
+            
+            # Dynamic Resizing for Selection Window
+            MAX_WINDOW_H = 900
+            MAX_WINDOW_W = 1600
+            
+            h, w = preview_frame.shape[:2]
+            scale_factor = 1.0
+            
+            if h > MAX_WINDOW_H or w > MAX_WINDOW_W:
+                scale_factor = min(MAX_WINDOW_H / h, MAX_WINDOW_W / w)
+                new_w = int(w * scale_factor)
+                new_h = int(h * scale_factor)
+                display_frame = cv2.resize(preview_frame, (new_w, new_h))
+                print(f"[INFO] Resizing selection window to {new_w}x{new_h} (Scale: {scale_factor:.2f})")
+            else:
+                display_frame = preview_frame
+
+            print("---------------------------------------------------------------")
+            print("📣 ACTION REQUIRED: Select the Region of Interest (ROI)")
+            print("   1. Draw a box around the area you want to track.")
+            print("   2. Press SPACE or ENTER to confirm.")
+            print("   3. Press 'c' to cancel ROI selection.")
+            print("---------------------------------------------------------------")
+            
+            r = cv2.selectROI("Select ROI", display_frame, fromCenter=False, showCrosshair=True)
+            cv2.destroyWindow("Select ROI")
+            
+            if int(r[2]) > 0 and int(r[3]) > 0:
+                # Map the coordinates back to the full resolution frame
+                real_x = int(r[0] / scale_factor)
+                real_y = int(r[1] / scale_factor)
+                real_w = int(r[2] / scale_factor)
+                real_h = int(r[3] / scale_factor)
+                
+                roi_bbox = (real_x, real_y, real_w, real_h)
+                print(f"✅ [SUCCESS] ROI selected: {roi_bbox}")
+            else:
+                print("⚠️ [WARNING] ROI selection cancelled or empty. Processing full frame.")
+            
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        else:
+            print("❌ [ERROR] Could not read first frame for ROI selection.")
 
 
     fps=cap.get(cv2.CAP_PROP_FPS)
@@ -431,7 +430,7 @@ def main():
 
     stop_event=threading.Event()
     frame_input_queue=queue.Queue(maxsize=FRAME_QUEUE_SIZE)
-    reader_thread=threading.Thread(target=frame_reader_thread_func,args=(cap,frame_input_queue,stop_event, effective_target_width_for_reader, rotate_for_portrait))
+    reader_thread=threading.Thread(target=frame_reader_thread_func,args=(cap,frame_input_queue,stop_event, effective_target_width_for_reader))
     reader_thread.daemon = True
     reader_thread.start()
 
@@ -462,20 +461,68 @@ def main():
                 continue
 
             frame_count += 1
-            results = model.track(frame_to_process, persist=True, verbose=False, conf=args.confidence_threshold)
-            annotated_frame = frame_to_process.copy()
+            
+            # ROI PRE-PROCESSING
+            inference_frame = frame_to_process
+            offset_x, offset_y = 0, 0
+            
+            if roi_bbox is not None:
+                rx, ry, rw, rh = roi_bbox
+                # Basic bounds checking
+                frame_h, frame_w = frame_to_process.shape[:2]
+                rx = max(0, min(rx, frame_w))
+                ry = max(0, min(ry, frame_h))
+                rw = max(1, min(rw, frame_w - rx))
+                rh = max(1, min(rh, frame_h - ry))
+                
+                inference_frame = frame_to_process[ry:ry+rh, rx:rx+rw]
+                offset_x, offset_y = rx, ry
+
+            results = model.track(inference_frame, persist=True, verbose=False, conf=args.confidence_threshold)
+            annotated_frame = frame_to_process.copy() 
 
             if results and results[0].boxes:
                 for box in results[0].boxes:
                     if box.id is None: continue
                     cls_id=int(box.cls[0]); class_name=model.names[cls_id]; track_id=int(box.id[0])
                     if class_name in args.allowed_classes:
-                        x1,y1,x2,y2=map(int,box.xyxy[0]); conf=box.conf[0]
+                        x1,y1,x2,y2=map(int,box.xyxy[0])
+                        conf=box.conf[0]
+                        
+                        # ROI COORDINATE ADJUSTMENT
+                        # Map coordinates from the cropped inference frame back to the full frame
+                        x1 += offset_x
+                        x2 += offset_x
+                        y1 += offset_y
+                        y2 += offset_y
+                        
                         label=f"ID:{track_id} {class_name} {conf:.2f}"
                         cv2.rectangle(annotated_frame,(x1,y1),(x2,y2),box_color,2)
                         (tw,th),_=cv2.getTextSize(label,cv2.FONT_HERSHEY_SIMPLEX,0.5,1)
                         cv2.rectangle(annotated_frame,(x1,y1-th-10),(x1+tw,y1-5),box_color,-1)
                         cv2.putText(annotated_frame,label,(x1,y1-5),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0,0,0),1)
+            
+            # OPENCV WATERMARKING
+            if ENABLE_WATERMARK:
+                h, w = annotated_frame.shape[:2]
+                
+                # Dynamic scaling: 1.0 scale for 1000px height roughly
+                font_scale = min(w, h) / 1000.0 * 0.8  
+                thickness = max(1, int(font_scale * 1.5))
+                
+                (text_w, text_h), baseline = cv2.getTextSize(WATERMARK_TEXT, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+                
+                margin_x = int(w * WATERMARK_MARGIN_FRACTION)
+                margin_y = int(h * WATERMARK_MARGIN_FRACTION)
+                
+                # Bottom-Right Position
+                x_pos = w - text_w - margin_x
+                y_pos = h - margin_y
+                
+                # Draw Shadow (Black outline)
+                cv2.putText(annotated_frame, WATERMARK_TEXT, (x_pos+1, y_pos+1), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0,0,0), thickness+1, cv2.LINE_AA)
+                # Draw Text (White)
+                cv2.putText(annotated_frame, WATERMARK_TEXT, (x_pos, y_pos), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255,255,255), thickness, cv2.LINE_AA)
 
             frame_output_queue.put((True, annotated_frame))
 
