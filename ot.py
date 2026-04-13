@@ -237,6 +237,7 @@ def process_audio_ffmpeg(video_source_path, temp_silent_video_abs_path, final_ou
         "-c:a", "aac",
         "-map", "0:v:0",
         "-map", "1:a:0?",
+        "-map_metadata", "-1",
         "-shortest",
         final_output_video_path
     ]
