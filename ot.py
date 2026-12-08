@@ -5950,7 +5950,7 @@ RENDER_QUEUE_SIZE = max(16, INFER_BATCH_SIZE * 2)
 OUTPUT_QUEUE_SIZE = 12
 ENCODER_STALL_TIMEOUT = 120.0
 UTILIZATION_UPDATE_INTERVAL = 1.0
-MAX_RAM_USAGE_PERCENT = 100
+MAX_RAM_USAGE_PERCENT = 88
 
 ENABLE_PREVIEW_IN_SCRIPT = False
 USE_GPU_IN_SCRIPT = True
@@ -6676,15 +6676,21 @@ def apply_roi_hfdr(frame, hf_detail, roi_mask, alpha_multipliers=None, priority_
     return frame
 
 
-def has_audio_stream(video_path: str) -> bool:
+def get_audio_codec_name(video_path: str) -> str:
     try:
         res = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0", video_path],
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", video_path],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8,
         )
-        return res.returncode == 0 and bool((res.stdout or "").strip())
+        if res.returncode == 0:
+            return (res.stdout or "").strip().splitlines()[0].strip().lower() if (res.stdout or "").strip() else ""
+        return ""
     except Exception:
-        return False
+        return ""
+
+
+def has_audio_stream(video_path: str) -> bool:
+    return bool(get_audio_codec_name(video_path))
 
 
 def start_ffmpeg_video_encoder(output_path, width, height, fps, vf_filter_string="", audio_source_path=None, pipe_pix_fmt="bgr24", engine_tag=None, v5_profile=None):
@@ -6695,6 +6701,7 @@ def start_ffmpeg_video_encoder(output_path, width, height, fps, vf_filter_string
         "-hide_banner",
         "-loglevel", "error",
         "-nostats",
+        "-thread_queue_size", "4",
         "-f", "rawvideo",
         "-pix_fmt", in_pix_fmt,
         "-s", f"{width}x{height}",
@@ -6702,9 +6709,10 @@ def start_ffmpeg_video_encoder(output_path, width, height, fps, vf_filter_string
         "-i", "-",
     ]
 
-    mux_audio_inline = bool(audio_source_path and has_audio_stream(audio_source_path))
+    audio_codec_in = get_audio_codec_name(audio_source_path) if audio_source_path else ""
+    mux_audio_inline = bool(audio_source_path and audio_codec_in)
     if mux_audio_inline:
-        ffmpeg_cmd.extend(["-i", audio_source_path])
+        ffmpeg_cmd.extend(["-vn", "-i", audio_source_path])
 
     filter_threads = str(max(2, min(8, os.cpu_count() or 4)))
     if vf_filter_string:
@@ -6735,7 +6743,10 @@ def start_ffmpeg_video_encoder(output_path, width, height, fps, vf_filter_string
         ])
 
     if mux_audio_inline:
-        ffmpeg_cmd.extend(["-c:a", "aac", "-af", "apad", "-b:a", "192k", "-shortest"])
+        if audio_codec_in in ("aac", "mp3", "ac3", "eac3", "alac"):
+            ffmpeg_cmd.extend(["-c:a", "copy", "-shortest"])
+        else:
+            ffmpeg_cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest", "-shortest_buf_duration", "1"])
 
     ffmpeg_cmd.extend([
         "-metadata", "major_brand=mp42",
@@ -7988,6 +7999,15 @@ def main():
             return False
 
         stitched_frames_map, _id_remap, _st_telem = v5_engine.finalize_stitches()
+        v5_engine._trajectory_buffer.clear()
+        model = None
+        if device_to_use == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        import gc
+        gc.collect()
         pass1_elapsed_s = max(0.001, time.perf_counter() - p1_start_perf)
         print(
             f"✅ [v5.0 Pass 1/2] Tracked {p1_frames} frames & finalized tracklet graph "
@@ -8032,18 +8052,23 @@ def main():
     stderr_thread = threading.Thread(target=drain_ffmpeg_stderr, args=(ffmpeg_process.stderr, ffmpeg_errors), daemon=True)
     stderr_thread.start()
 
+    is_high_res_4k = (original_width * original_height) >= 3_600_000
+    p2_frame_q_size = 4 if is_high_res_4k else FRAME_QUEUE_SIZE
+    p2_render_q_size = 4 if is_high_res_4k else RENDER_QUEUE_SIZE
+    p2_output_q_size = 4 if is_high_res_4k else OUTPUT_QUEUE_SIZE
     stop_event = threading.Event()
-    frame_input_queue = queue.Queue(maxsize=FRAME_QUEUE_SIZE)
-    track_input_queue = queue.Queue(maxsize=RENDER_QUEUE_SIZE)
-    render_input_queue = queue.Queue(maxsize=RENDER_QUEUE_SIZE)
-    frame_output_queue = queue.Queue(maxsize=OUTPUT_QUEUE_SIZE)
+    frame_input_queue = queue.Queue(maxsize=p2_frame_q_size)
+    track_input_queue = queue.Queue(maxsize=p2_render_q_size)
+    render_input_queue = queue.Queue(maxsize=p2_render_q_size)
+    frame_output_queue = queue.Queue(maxsize=p2_output_q_size)
     writer_state = {"written": 0, "last_write": time.monotonic(), "error": None}
     render_state = {"rendered": 0, "error": None, "adaptive": ""}
     tracker_state = {"tracked": 0, "error": None}
 
+    p2_reader_resize_w = None if use_two_pass_stitch else target_width_for_reader
     reader_thread = threading.Thread(
         target=frame_reader_thread_func,
-        args=(cap, frame_input_queue, stop_event, original_width, original_height, target_width_for_reader, True)
+        args=(cap, frame_input_queue, stop_event, original_width, original_height, p2_reader_resize_w, True)
     )
     reader_thread.daemon = True
     reader_thread.start()
@@ -8455,7 +8480,10 @@ def main():
                     tracking_stats["frame_latencies"].append(inference_time_ms)
                 res_obj = results_list[idx_item] if idx_item < len(results_list) else None
                 det_boxes_np = res_obj.boxes.cpu().numpy() if (res_obj is not None and res_obj.boxes is not None) else None
-                frame_h, frame_w = frame_to_process.shape[:2]
+                if use_two_pass_stitch:
+                    frame_w, frame_h = effective_tracking_width, effective_tracking_height
+                else:
+                    frame_h, frame_w = frame_to_process.shape[:2]
                 enqueue_track((True, (
                     frame_count,
                     original_frame,
