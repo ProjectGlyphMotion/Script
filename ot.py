@@ -8251,7 +8251,9 @@ def main():
                     skip_temporal = False
                     temporal_blended = False
                     should_gate = motion_score >= ADAPTIVE_MOTION_GATE_THRESHOLD
-                    if should_gate:
+                    if not ADAPTIVE_HFDR_ENABLED:
+                        hfdr_state = "OFF"
+                    elif should_gate:
                         telemetry["hfdr_gated_count"] += 1
                         hfdr_state = "GATED"
                     else:
@@ -8323,7 +8325,7 @@ def main():
                     if roi_enabled and roi_coords and roi_show_overlay:
                         annotated_frame_for_output = draw_roi_overlay(annotated_frame_for_output, roi_coords, roi_overlay_opacity)
 
-                    if not should_gate and original_frame is not None and cached_hf_detail is not None:
+                    if ADAPTIVE_HFDR_ENABLED and not should_gate and original_frame is not None and cached_hf_detail is not None:
                         try:
                             if active_mode == "B" and len(scaled_roi_detections) > 0:
                                 roi_refresh_interval = adaptive_controller.compute_roi_refresh_interval(motion_score)
@@ -8337,7 +8339,7 @@ def main():
                             if cur_frame_idx <= 5:
                                 print(f"⚠️ [WARNING] HFDR application failed on frame {cur_frame_idx}: {hfdr_error}")
 
-                    if temporal_blended and prev_output_frame is not None:
+                    if ADAPTIVE_HFDR_ENABLED and temporal_blended and prev_output_frame is not None:
                         try:
                             if prev_output_frame.shape == annotated_frame_for_output.shape:
                                 annotated_frame_for_output = cv2.addWeighted(
