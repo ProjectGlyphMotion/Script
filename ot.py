@@ -6924,8 +6924,10 @@ def _play_startup_intro_and_system_check(engine_tag: str, profile_name: str, mod
                     resolved_model = cand
             model_label = os.path.basename(resolved_model)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                fut_imports = pool.submit(_ensure_runtime_imports, True)
+            # Start heavy AI/CV imports on a background daemon thread so the prompt appears right after fast probes
+            threading.Thread(target=_ensure_runtime_imports, args=(True,), name="prewarm-imports", daemon=True).start()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
                 fut_gpu = pool.submit(_probe_gpu)
                 fut_ffmpeg = pool.submit(_probe_cmd, ["ffmpeg", "-nostdin", "-version"], 5)
                 fut_ffprobe = pool.submit(_probe_cmd, ["ffprobe", "-version"], 5)
@@ -6983,7 +6985,6 @@ def _play_startup_intro_and_system_check(engine_tag: str, profile_name: str, mod
                         warnings_list.append(f"NVENC unavailable ({hevc_err}) — falling back to {FFMPEG_VIDEO_CODEC}")
                         _on_stage("nvenc", "warn", f"CPU {FFMPEG_VIDEO_CODEC} fallback")
 
-                fut_imports.result()
             if os.path.isfile(resolved_model):
                 _on_stage("engine", "ok", f"{engine_tag} ({profile_name}) · {model_label}")
             else:
@@ -7525,13 +7526,6 @@ def main():
     _play_startup_intro_and_system_check(startup_engine_tag, effective_v5_profile, args.model)
 
     try:
-        cpu_cores = os.cpu_count()
-        if cpu_cores and torch is not None:
-            torch.set_num_threads(max(1, cpu_cores // 2))
-    except Exception:
-        pass
-
-    try:
         rgb_parts = [int(c.strip()) for c in str(args.box_color).split(",")]
         if len(rgb_parts) != 3 or not all(0 <= c <= 255 for c in rgb_parts):
             raise ValueError
@@ -7552,6 +7546,15 @@ def main():
         except EOFError:
             current_input_video = ""
     current_input_video = normalize_input_video_path(current_input_video)
+
+    # Wait for background pre-warming to finish (returns immediately if already done)
+    _ensure_runtime_imports(silent=False)
+    try:
+        cpu_cores = os.cpu_count()
+        if cpu_cores and torch is not None:
+            torch.set_num_threads(max(1, cpu_cores // 2))
+    except Exception:
+        pass
 
     roi_enabled = args.roi_enabled.lower() == 'true'
     roi_coords = None
