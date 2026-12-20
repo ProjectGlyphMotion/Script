@@ -5971,7 +5971,7 @@ WATERMARK_OPACITY = 0.7
 WATERMARK_MARGIN_FRACTION = 0.02
 
 DEFAULT_ROI_ENABLED = False
-DEFAULT_ROI_SHOW_OVERLAY = True
+DEFAULT_ROI_SHOW_OVERLAY = False
 DEFAULT_ROI_OVERLAY_OPACITY = 30
 ROI_OVERLAY_COLOR = (20, 20, 30)
 
@@ -6469,7 +6469,12 @@ def parse_arguments():
     parser.add_argument("--roi_y", type=float, default=0.0, help="ROI Y position (0-1 normalized).")
     parser.add_argument("--roi_width", type=float, default=1.0, help="ROI width (0-1 normalized).")
     parser.add_argument("--roi_height", type=float, default=1.0, help="ROI height (0-1 normalized).")
-    parser.add_argument("--roi_show_overlay", type=str, default="true", help="Show semi-transparent overlay outside ROI (true/false).")
+    parser.add_argument(
+        "--roi_show_overlay",
+        type=str,
+        default="true" if DEFAULT_ROI_SHOW_OVERLAY else "false",
+        help="Show semi-transparent overlay outside ROI in output (true/false, default: false).",
+    )
     parser.add_argument("--roi_overlay_opacity", type=int, default=DEFAULT_ROI_OVERLAY_OPACITY, help="ROI overlay opacity (0-100).")
     parser.add_argument("-p", "--preview", action="store_true", help="Show live OpenCV preview window while rendering.")
     parser.add_argument("--watermark", action="store_true", help="Enable Project GlyphMotion text watermark on output video.")
